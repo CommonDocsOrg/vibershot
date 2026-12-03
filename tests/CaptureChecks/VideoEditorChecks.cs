@@ -9,6 +9,7 @@ using System.Windows;
 using System.Windows.Input;
 using Vibershot.Editing;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 
 /// <summary>Checks for the video editor: timeline edits, the project file, ffmpeg arguments and a real layered export.</summary>
 static class VideoEditorChecks
@@ -602,6 +603,59 @@ static class VideoEditorChecks
         Check(history.Current.Tracks.First(t => t.Name == "V2").Hidden, "eye toggle hides the layer");
     }
 
+    static void PreviewEndAndSeek(FfmpegRunner runner, MediaSource desktop, MediaSource camera)
+    {
+        VideoProject ProjectWithCamera(MediaSource screen, MediaSource webcam) =>
+            TimelineOps.InsertOnTop(TimelineOps.ForSource(screen), webcam, 30, out _,
+                new Placement { X = 0, Y = 0, Width = 80, Height = 60 });
+
+        var preview = new VideoPreview { Runner = runner };
+        var bounds = new Rect(0, 0, 352, 212);
+        preview.Measure(bounds.Size);
+        preview.Arrange(bounds);
+
+        bool ShowsBoth(VideoProject project, long frame)
+        {
+            var timeout = System.Diagnostics.Stopwatch.StartNew();
+            do
+            {
+                preview.Show(project, frame, playing: false);
+                preview.Arrange(bounds);
+                preview.UpdateLayout();
+                var bitmap = new RenderTargetBitmap(352, 212, 96, 96, PixelFormats.Pbgra32);
+                bitmap.Render(preview);
+
+                byte[] pixel = new byte[4];
+                byte ChannelAt(int x, int y, int channel)
+                {
+                    Point point = preview.CanvasToScreen(new Point(x, y));
+                    bitmap.CopyPixels(new Int32Rect((int)point.X, (int)point.Y, 1, 1), pixel, 4, 0);
+                    return pixel[channel];
+                }
+
+                if (ChannelAt(160, 90, 2) > 170 && ChannelAt(40, 30, 0) > 170) return true;
+                System.Threading.Thread.Sleep(20);
+            } while (timeout.Elapsed < TimeSpan.FromSeconds(3));
+            return false;
+        }
+
+        try
+        {
+            var project = ProjectWithCamera(desktop, camera);
+            Check(ShowsBoth(project, project.Duration - 2), "desktop and camera visible before timeline end");
+            preview.Show(project, project.Duration - 1, playing: true);
+            Check(ShowsBoth(project, project.Duration), "desktop and camera stay visible at timeline end");
+            Check(ShowsBoth(project, 45), "both layers recover on seeking back from timeline end");
+
+            // A recording can claim a longer duration than its last decodable video frame.
+            preview.Reset();
+            var padded = ProjectWithCamera(desktop with { Duration = 4 }, camera with { Duration = 3 });
+            preview.Show(padded, padded.Duration - 1, playing: false);
+            Check(ShowsBoth(padded, 45), "both layers recover from a decoder started past the end of its source");
+        }
+        finally { preview.Reset(); }
+    }
+
     /// <summary>Renders a real two-layer project and checks the result frame by frame.</summary>
     public static void RunLive(FfmpegRunner runner, EncoderInfo encoder, string dir)
     {
@@ -624,6 +678,8 @@ static class VideoEditorChecks
         var redSource = MediaSource.From(Ffprobe.ProbeAsync(red).GetAwaiter().GetResult());
         var blueSource = MediaSource.From(Ffprobe.ProbeAsync(blue).GetAwaiter().GetResult());
         Check(redSource.HasAudio && !blueSource.HasAudio && redSource.Width == 320 && blueSource.Height == 120, "probed test clips");
+        PreviewEndAndSeek(runner, redSource, blueSource);
+        Console.WriteLine("PASS: layered video preview at timeline end and seeking back after decoder EOF.");
         var project = TimelineOps.ForSource(redSource);
         project = TimelineOps.AddTrack(project, TrackKind.Visual, out var v2);
         project = TimelineOps.Insert(project, blueSource, v2, 30, out var blueClip);

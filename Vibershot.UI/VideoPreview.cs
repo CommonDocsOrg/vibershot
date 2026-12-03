@@ -129,7 +129,8 @@ public sealed class VideoPreview : FrameworkElement
     public void Show(VideoProject project, long frame, bool playing)
     {
         if (project.Width != _project.Width || project.Height != _project.Height || project.FrameRate != _project.FrameRate) Reset();
-        _project = project; _frame = frame; _playing = playing;
+        // The playhead can sit on the end marker, one frame past the last drawable frame.
+        _project = project; _frame = Math.Min(frame, Math.Max(0, project.Duration - 1)); _playing = playing;
         Sync();
     }
 
@@ -801,12 +802,15 @@ public sealed class VideoPreview : FrameworkElement
         /// <summary>Brings the bitmap to <paramref name="frame"/> if that frame has been decoded. True when the picture changed.</summary>
         public bool Advance(long frame)
         {
-            bool restart = _frames == null || frame < _shown || frame > Math.Max(_shown, _startedAt) + _project.Rate.Rounded * 2L;
+            // Even a decoder that hasn't shown a frame yet cannot read before its start.
+            long decodedThrough = _gotFirst ? _shown : _startedAt;
+            bool seekingBack = frame < decodedThrough;
+            bool restart = _frames == null || seekingBack || frame > decodedThrough + _project.Rate.Rounded * 2L;
             if (restart)
             {
                 // A decoder that has not produced its first frame yet is about to; give it a moment
                 // before throwing it away, so fast scrubbing does not starve the picture.
-                if (_frames != null && !_gotFirst && (DateTime.UtcNow - _startedTime).TotalMilliseconds < 350) return Drain(frame, onlyFirst: true);
+                if (!seekingBack && _frames != null && !_gotFirst && (DateTime.UtcNow - _startedTime).TotalMilliseconds < 350) return Drain(frame, onlyFirst: true);
                 Start(frame);
             }
             return Drain(frame, onlyFirst: false);
@@ -835,7 +839,7 @@ public sealed class VideoPreview : FrameworkElement
         {
             Stop();
             frame = Math.Clamp(frame, _clip.Start, Math.Max(_clip.Start, _clip.End - 1));
-            _startedAt = frame; _shown = _shown >= 0 ? frame - 1 : -1; _gotFirst = false; _startedTime = DateTime.UtcNow;
+            _startedAt = frame; _gotFirst = false; _startedTime = DateTime.UtcNow;
             var cancel = _cancel = new CancellationTokenSource();
             var frames = _frames = Channel.CreateBounded<(long, byte[])>(new BoundedChannelOptions(4) { SingleReader = true, SingleWriter = true });
             FrameReader reader;
